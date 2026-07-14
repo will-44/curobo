@@ -26,7 +26,7 @@ from curobo._src.state.state_joint import JointState
 from curobo._src.types.control_space import ControlSpace
 from curobo._src.types.tool_pose import GoalToolPose, ToolPose
 from curobo._src.util.cuda_event_timer import CudaEventTimer
-from curobo._src.util.logging import log_and_raise, log_info
+from curobo._src.util.logging import log_and_raise, log_info, log_warn
 from curobo._src.util.trajectory_execution_manager import TrajectoryExecutionManager
 
 
@@ -374,12 +374,15 @@ class MPCSolver:
 
         When *robot_ids* is provided, only the poses for those robots are
         overwritten inside the previously stored goal; otherwise the full goal
-        is replaced. If *run_ik* is ``True``, an IK solve via
-        :attr:`ik_solver` is attempted to obtain a feasible goal joint
-        configuration, and joint-position tracking is enabled when
-        *use_ik_goal* is also ``True``. When *run_ik* is ``False``,
-        joint-position tracking is disabled and only the Cartesian goal is
-        updated in the rollout parameters.
+        is replaced. The Cartesian tool-pose goal is **always** applied to the
+        rollout parameters. If *run_ik* is ``True``, an IK solve via
+        :attr:`ik_solver` is additionally attempted to obtain a feasible goal
+        joint configuration, and joint-position tracking is enabled when
+        *use_ik_goal* is also ``True`` and IK succeeds. If IK is requested but
+        fails, the solver falls back to tracking the Cartesian tool pose only
+        (joint-position tracking disabled) rather than silently ignoring the
+        goal. When *run_ik* is ``False``, joint-position tracking is disabled
+        and only the Cartesian goal is updated.
 
         Args:
             goal_tool_poses: Target tool-frame poses. Position shape
@@ -395,8 +398,10 @@ class MPCSolver:
                 not all problems converge; otherwise require full success.
 
         Returns:
-            ``True`` if the goal was successfully updated (including IK when
-            requested), ``False`` if IK was requested but failed.
+            ``True`` if joint-position tracking was enabled from a converged IK
+            solution (or if ``run_ik`` is ``False``); ``False`` if IK was
+            requested but failed. In all cases the Cartesian tool-pose goal is
+            applied.
         """
         if robot_ids is not None:
             if self._goal_tool_poses is None:
@@ -414,21 +419,27 @@ class MPCSolver:
 
         if run_ik:
             ik_result = self._solve_ik_for_goal(goal_tool_poses, robot_ids)
-            if ik_result is not None:
-                if use_best_effort_ik or torch.all(ik_result.success):
-                    goal_joint_state = JointState.from_position(
-                        ik_result.solution.view(-1, self.action_dim), joint_names=self.joint_names
+            ik_ok = ik_result is not None and (
+                use_best_effort_ik or bool(torch.all(ik_result.success))
+            )
+            if ik_ok and use_ik_goal:
+                goal_joint_state = JointState.from_position(
+                    ik_result.solution.view(-1, self.action_dim), joint_names=self.joint_names
+                )
+                self.update_goal_state(goal_joint_state)
+                self.enable_joint_position_tracking()
+                log_info("IK succeeded, tracking IK joint solution together with the tool pose")
+            else:
+                if not ik_ok:
+                    log_warn(
+                        "IK failed for goal tool pose; tracking Cartesian tool pose only"
                     )
-                    log_info("IK succeeded, updated target joint configuration with IK solution")
-                    if use_ik_goal:
-                        self.update_goal_state(goal_joint_state)
-                        current_state = self.core._goal_buffer.current_js.clone()
-                        self.enable_joint_position_tracking()
-                    new_goal_buffer = self.goal_registry_manager.update_goal_tool_poses(goal_tool_poses)
-                    self._goal_tool_poses = goal_tool_poses
-                    self._update_rollout_params(new_goal_buffer)
-                    return True
-            return False
+                self.disable_joint_position_tracking()
+            # Always apply the Cartesian tool-pose goal, regardless of IK outcome.
+            new_goal_buffer = self.goal_registry_manager.update_goal_tool_poses(goal_tool_poses)
+            self._goal_tool_poses = goal_tool_poses
+            self._update_rollout_params(new_goal_buffer)
+            return ik_ok
         else:
             self.disable_joint_position_tracking()
             new_goal_buffer = self.goal_registry_manager.update_goal_tool_poses(goal_tool_poses)

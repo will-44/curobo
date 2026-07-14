@@ -343,6 +343,39 @@ class TestMPCSolverGoalUpdates:
         assert result.success is not None
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+    def test_update_goal_tool_poses_ik_failure_still_applies_cartesian_goal(self, setup_solver):
+        """Regression: on IK failure the Cartesian goal must still be applied.
+
+        Previously, ``update_goal_tool_poses(run_ik=True)`` returned ``False``
+        without applying the tool-pose goal when the internal IK solve failed,
+        silently leaving the MPC with no (or a stale) goal. The goal must now be
+        applied regardless, with joint-position tracking disabled as a
+        Cartesian-only fallback.
+        """
+        solver, current_state = setup_solver
+
+        # Build an unreachable target (current tool pose shifted 100 m) so IK fails.
+        kin_result = solver.compute_kinematics(current_state)
+        pose_dict = kin_result.tool_poses.to_dict()
+        target_link = solver.tool_frames[0]
+        pose_dict[target_link].position = pose_dict[target_link].position + 100.0
+        goal_tool_poses = GoalToolPose.from_poses(
+            pose_dict, ordered_tool_frames=solver.tool_frames, num_goalset=1
+        )
+
+        ok = solver.update_goal_tool_poses(goal_tool_poses, run_ik=True)
+
+        # IK failed on the unreachable pose ...
+        assert ok is False
+        # ... but the Cartesian tool-pose goal was still applied (no silent no-op).
+        assert solver._goal_tool_poses is goal_tool_poses
+        # ... and joint-position tracking fell back to disabled (cspace target weight 0).
+        for rollout in solver.core.get_all_rollout_instances(include_optimizer_rollouts=True):
+            for cspace_cost in rollout.get_cost_component_by_name("cspace"):
+                if cspace_cost is not None:
+                    assert float(cspace_cost._cspace_target_weight.abs().max()) == 0.0
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
     def test_update_goal_state(self, setup_solver):
         """Test update_goal_state updates the goal state."""
         solver, current_state = setup_solver
